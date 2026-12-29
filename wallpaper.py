@@ -6,7 +6,7 @@
 """
 
 # 版本号（单一来源：修改 APP_VERSION 即可，界面显示与 Release tag 均由此派生）
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 APP_VERSION_DISPLAY = "V" + APP_VERSION.rsplit(".", 1)[0]  # 如 "V1.0"
 
 import os
@@ -2470,6 +2470,8 @@ class MainWindow(FluentWindow):
         self.cur_page = 1
         self.total_pages = 1
         self.loading = False
+        self._offline = False        # 站方风控/网络失败时的本地缓存态
+        self._offline_retry = False # 离线自动重试定时器是否已排队
         self._previews = set()   # 保持预览对话框引用，防止被 GC
         self._dark = (SETTINGS["theme"] == "dark")
         self._really_quit = False
@@ -2765,6 +2767,7 @@ class MainWindow(FluentWindow):
 
     def _on_list(self, result):
         self.loading = False
+        self._offline = False
         items, page, total = result
         self.cur_page = page
         self.total_pages = max(total, 1)
@@ -2789,9 +2792,56 @@ class MainWindow(FluentWindow):
         p.scroll.verticalScrollBar().setValue(0)
 
     def _on_list_failed(self, msg):
+        """站方风控 / 网络失败：不弹红色提示，静默切到本地缓存缩略图。
+
+        百度云 WAF 开启时全站返回 405 + JS 挑战页，requests 无法执行 JS，
+        改 UA / TLS 指纹 / 重试均无效；且历史上 WAF 会自行关闭
+        （2026-10-13 开 → 11-03 关）。故做离线降级 + 每 60s 静默重试，
+        站方恢复后自动回到在线数据，无需重启程序。
+        """
         self.loading = False
-        self.page.page_info.setText("加载失败")
-        notify(self, "error", "加载失败", msg, 5000)
+        self._offline = True
+        n = self._show_offline_cache()
+        reason = "站方风控暂不可用" if "405" in str(msg) else "网络暂不可用"
+        self.page.page_info.setText(f"{reason} · 离线浏览本地缓存 {n} 张")
+        if not self._offline_retry:
+            self._offline_retry = True
+            QTimer.singleShot(60000, self._retry_offline)
+
+    def _show_offline_cache(self):
+        """用 cache/ 里已缓存的缩略图填网格；离线卡片不挂网络动作，避免误触报错。"""
+        p = self.page
+        self._clear_grid()
+        files = []
+        try:
+            for fn in os.listdir(CACHE_DIR):
+                if fn.endswith(".jpg") and not fn.startswith("_"):
+                    fp = os.path.join(CACHE_DIR, fn)
+                    files.append((os.path.getmtime(fp), fp))
+            files.sort(reverse=True)   # 最近缓存的排前面
+        except Exception:
+            pass
+        files = [fp for _, fp in files[:24]]
+        cols = max(1, p.grid_host.width() // 250)
+        for i, fp in enumerate(files):
+            card = WallpaperCard(f"本地缓存 {i + 1:02d}", "", "")
+            card.setCursor(Qt.ArrowCursor)
+            card.setContextMenuPolicy(Qt.NoContextMenu)
+            try:
+                with open(fp, "rb") as f:
+                    card.set_thumb(f.read())
+            except Exception:
+                pass
+            p.grid.addWidget(card, i // cols, i % cols)
+        p.page_edit.setText("1")
+        p.scroll.verticalScrollBar().setValue(0)
+        return len(files)
+
+    def _retry_offline(self):
+        """静默探测站方是否恢复；成功走 _on_list 自动切回在线，失败再排下一轮。"""
+        self._offline_retry = False
+        if self._offline and self.mode == "home" and not self.loading:
+            self._load_page(self.cur_page)
 
     def _clear_grid(self):
         p = self.page
