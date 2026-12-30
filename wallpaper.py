@@ -6,13 +6,21 @@
 """
 
 # 版本号（单一来源：修改 APP_VERSION 即可，界面显示与 Release tag 均由此派生）
-APP_VERSION = "1.0.2"
-APP_VERSION_DISPLAY = "V" + APP_VERSION.rsplit(".", 1)[0]  # 如 "V1.0"
+APP_VERSION = "1.0.3"
+# 发布日期兜底值（与 GitHub Release 保持一致；运行时由 GitHub 上该版本的 Release 实际 tag / published_at 同步覆盖）
+APP_RELEASE_DATE = "2026-12-30"
+
+# GitHub 仓库（版本检测：读取最新 Release 的 tag 与正文作为更新日志）
+GITHUB_REPO = "jman-test/NetBianWallpaper"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_TAG_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{{tag}}"
+GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 
 import os
 import re
 import sys
 import json
+import time
 import hashlib
 import threading
 import random
@@ -27,7 +35,7 @@ except Exception:
 
 from PySide6 import QtWidgets
 from PySide6.QtCore import (Qt, Signal, QObject, QSize, QPropertyAnimation,
-                            QTimer, QEvent, QRect, QRectF, QPoint)
+                            QTimer, QEvent, QRect, QRectF, QPoint, QUrl)
 from PySide6.QtGui import (QPixmap, QIcon, QColor, QFont, QDesktopServices,
                            QAction, QImage, QPainter, QCursor)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
@@ -35,7 +43,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel,
                                QScrollArea, QFrame, QPushButton, QDialog,
                                QFileDialog, QStackedWidget, QGraphicsOpacityEffect,
                                QMenu, QSystemTrayIcon, QColorDialog,
-                               QSizePolicy, QSpacerItem, QTimeEdit)
+                               QSizePolicy, QSpacerItem, QTimeEdit,
+                               QTextBrowser, QCheckBox)
 
 from qfluentwidgets import (FluentWindow, MSFluentWindow, NavigationInterface,
                             NavigationItemPosition, FluentIcon, InfoBar,
@@ -77,8 +86,31 @@ def widget_alive(w):
 BASE_URL = "https://www.netbian.com"
 IMG_HOST = "https://img.netbian.com"
 
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+# 浏览器指纹组：UA / Client Hints / TLS 指纹必须成套且版本一致，
+# 否则「UA 说 136 但 TLS 是 120」这种自相矛盾反而更容易被 WAF 识别。
+# 主用第一组；遇到 403/405/429 时轮换下一组重试（见 NetBian.get_html）。
+BROWSER_PROFILES = [
+    {
+        "ua": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"),
+        "ch_ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="24"',
+        "impersonate": "chrome136",
+    },
+    {
+        "ua": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"),
+        "ch_ua": '"Chromium";v="142", "Google Chrome";v="142", "Not.A/Brand";v="99"',
+        "impersonate": "chrome142",
+    },
+    {
+        "ua": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        "ch_ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+        "impersonate": "chrome131",
+    },
+]
+
+UA = BROWSER_PROFILES[0]["ua"]
 
 HEADERS = {
     "User-Agent": UA,
@@ -86,7 +118,7 @@ HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     "Accept-Encoding": "gzip, deflate, br",
     "Referer": BASE_URL + "/index.htm",
-    "Sec-Ch-Ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
+    "Sec-Ch-Ua": BROWSER_PROFILES[0]["ch_ua"],
     "Sec-Ch-Ua-Mobile": "?0",
     "Sec-Ch-Ua-Platform": '"Windows"',
     "Sec-Fetch-Dest": "document",
@@ -95,6 +127,13 @@ HEADERS = {
     "Sec-Fetch-User": "?1",
     "Upgrade-Insecure-Requests": "1",
 }
+
+# 每页展示：20 张 = 4 行 × 5 列。
+# 源站列表页约 10 条/页，所以首页/分类每页合并 2 个源页（去重后正好 20 张）；
+# 搜索源页本身约 17 条/页，不合并（1:1 对应，避免丢条目）。
+PAGE_SIZE = 20
+GRID_COLS = 5
+SOURCE_PAGES_PER_UI_PAGE = 2   # 非搜索模式：1 个 UI 页 = 2 个源页
 
 # 分类兜底表（若动态解析失败时使用）
 FALLBACK_CATEGORIES = [
@@ -175,6 +214,7 @@ SETTINGS = {
         "interval_min": 30,                  # 切换间隔（分钟）
     },
     "minimize_to_tray": True,                # 最小化到系统托盘
+    "skip_update_version": "",               # 版本检测：用户选择「不再提醒」的版本 tag
     # === 新玻璃配置（取代老的 accent_color + glass_skin + auto_color 三个独立字段）===
     # enabled   : 总开关（False 时回 Mica 默认）
     # color     : 主色源，驱动 qfw 强调色（按钮 hover/focus/链接）+ SWCA 客户区渐变色
@@ -329,6 +369,7 @@ def load_settings():
         if isinstance(asw, dict):
             SETTINGS["auto_switch"].update(asw)
         SETTINGS["minimize_to_tray"] = bool(cfg.get("minimize_to_tray", True))
+        SETTINGS["skip_update_version"] = str(cfg.get("skip_update_version", "") or "")
         # === 新玻璃配置加载 ===
         # 优先级：新结构 → 老字段迁移
         glass_cfg = cfg.get("glass")
@@ -402,6 +443,7 @@ def save_settings():
         "theme": SETTINGS["theme"],
         "auto_switch": SETTINGS["auto_switch"],
         "minimize_to_tray": SETTINGS["minimize_to_tray"],
+        "skip_update_version": SETTINGS.get("skip_update_version", ""),
         "glass": SETTINGS["glass"],
         "dark_schedule": SETTINGS.get("dark_schedule", {
             "enabled": False,
@@ -679,57 +721,301 @@ def notify(parent, kind, title, content, duration=2500):
 
 
 # ---------------------------------------------------------------------------
+# 版本检测（GitHub Release）
+# ---------------------------------------------------------------------------
+def _ver_tuple(v):
+    """'v1.0.10' -> (1, 0, 10)；非数字后缀忽略，便于正确比较 1.0.10 > 1.0.9"""
+    parts = []
+    for seg in re.split(r"[.\-+\s]", str(v or "").strip().lstrip("vV")):
+        m = re.match(r"^(\d+)", seg)
+        if m:
+            parts.append(int(m.group(1)))
+        elif parts:
+            break
+    return tuple(parts) or (0,)
+
+
+def _is_newer_version(remote, local):
+    a, b = _ver_tuple(remote), _ver_tuple(local)
+    n = max(len(a), len(b))
+    a += (0,) * (n - len(a))
+    b += (0,) * (n - len(b))
+    return a > b
+
+
+def _fmt_date_cn(iso_date):
+    """'2026-12-30' / ISO8601 -> '2026 年 12 月 30 日'；解析失败返回空串。"""
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", str(iso_date or "").strip())
+    if not m:
+        return ""
+    y, mo, d = (int(x) for x in m.groups())
+    return f"{y} 年 {mo:02d} 月 {d:02d} 日"
+
+
+def _about_release_text(tag_or_ver, published_at):
+    """「关于软件」展示用的版本号与更新日期（版本号与 GitHub tag 同源）。
+
+    返回 (版本胶囊文本, 日期文本)；任一字段缺失时用本地常量兜底。
+    """
+    ver = str(tag_or_ver or "").strip().lstrip("vV") or APP_VERSION
+    date_cn = _fmt_date_cn(published_at) or _fmt_date_cn(APP_RELEASE_DATE)
+    return f"V{ver}", date_cn
+
+
+class UpdateChecker:
+    """读取 GitHub 最新 Release（公开 API，无需 token）。
+
+    只做"检测 + 展示日志 + 打开下载页"，不自动下载/替换文件。
+    """
+
+    @staticmethod
+    def _get_json(url, timeout=12):
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"NetBianWallpaper/{APP_VERSION}",
+        }
+        try:
+            r = requests.get(url, headers=headers, timeout=timeout)
+        except Exception:
+            # 部分代理/安全软件会替换 HTTPS 证书导致校验失败；这里只读公开 JSON，
+            # 失败后放宽校验重试一次（不放宽的话这类环境永远检测不了更新）
+            r = requests.get(url, headers=headers, timeout=timeout, verify=False)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
+
+    @classmethod
+    def fetch_latest(cls):
+        d = cls._get_json(GITHUB_RELEASES_API)
+        if not d:
+            raise RuntimeError("仓库暂无 Release 记录")
+        tag = (d.get("tag_name") or "").strip()
+        assets = d.get("assets") or []
+        dl = ""
+        for a in assets:
+            if str(a.get("name", "")).lower().endswith(".exe"):
+                dl = a.get("browser_download_url") or ""
+                break
+        if not dl and assets:
+            dl = assets[0].get("browser_download_url") or ""
+        return {
+            "tag": tag,
+            "version": tag.lstrip("vV"),
+            "name": d.get("name") or tag,
+            "body": (d.get("body") or "").strip(),
+            "html_url": d.get("html_url") or GITHUB_RELEASES_PAGE,
+            "download_url": dl,
+            "published_at": (d.get("published_at") or "")[:10],
+        }
+
+    @classmethod
+    def fetch_release_by_tag(cls, tag):
+        """按 tag 读取对应 Release 的 tag 与发布日期（同步「关于软件」用）。
+
+        仓库无此 tag（如尚未发布）返回 None，不抛异常。
+        """
+        tag = str(tag or "").strip()
+        if not tag:
+            return None
+        try:
+            d = cls._get_json(GITHUB_RELEASES_TAG_API.format(tag=tag))
+        except Exception:
+            return None
+        if not d:
+            return None
+        return {
+            "tag": (d.get("tag_name") or tag).strip(),
+            "published_at": (d.get("published_at") or
+                             d.get("created_at") or "")[:10],
+        }
+
+
+class UpdateDialog(QDialog):
+    """发现新版本弹窗：版本号 + GitHub Release 更新日志（Markdown 渲染） + 下载入口。"""
+
+    def __init__(self, info, parent=None):
+        super().__init__(parent)
+        self.info = info
+        self._dark = isDarkTheme()
+        self.setWindowTitle("发现新版本")
+        self.resize(620, 500)
+        self.setMinimumSize(480, 380)
+
+        bg = "#1f1f1f" if self._dark else "#f6f6f6"
+        text = "#f5f5f5" if self._dark else "#1a1a1a"
+        sub = "#a6a6a6" if self._dark else "#666666"
+        border = "rgba(255,255,255,0.10)" if self._dark else "rgba(0,0,0,0.10)"
+        self.setStyleSheet(f"QDialog {{ background:{bg}; }}")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(10)
+
+        tag = info.get("tag") or ("v" + str(info.get("version", "")))
+        lay.addWidget(SubtitleLabel(f"发现新版本 {tag}", self))
+
+        bits = [f"当前版本 V{APP_VERSION}", f"最新版本 {tag}"]
+        if info.get("published_at"):
+            bits.append(f"发布于 {info['published_at']}")
+        meta = CaptionLabel("　·　".join(bits), self)
+        meta.setStyleSheet(f"color:{sub}; background:transparent;")
+        lay.addWidget(meta)
+
+        cap = CaptionLabel("更新日志（取自 GitHub Release）", self)
+        cap.setStyleSheet(f"color:{sub}; background:transparent;")
+        lay.addWidget(cap)
+
+        self.browser = QTextBrowser(self)
+        self.browser.setOpenExternalLinks(True)
+        self.browser.setFrameShape(QFrame.NoFrame)
+        self.browser.setStyleSheet(
+            f"QTextBrowser {{ background:transparent; color:{text};"
+            f" border:1px solid {border}; border-radius:6px; padding:10px 12px;"
+            f" font-size:13px; }}")
+        body = (info.get("body") or "").strip() or "（该版本未填写更新日志）"
+        try:
+            self.browser.setMarkdown(body)
+        except Exception:
+            self.browser.setPlainText(body)
+        lay.addWidget(self.browser, 1)
+
+        hint = CaptionLabel("下载后直接覆盖原 NetBianWallpaper.exe 即可完成更新", self)
+        hint.setStyleSheet(f"color:{sub}; background:transparent;")
+        lay.addWidget(hint)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.chk_skip = QCheckBox("不再提醒此版本", self)
+        self.chk_skip.setStyleSheet(f"color:{sub}; background:transparent;")
+        row.addWidget(self.chk_skip)
+        row.addStretch(1)
+
+        self.btn_page = PushButton("打开发布页", self)
+        self.btn_page.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(info.get("html_url") or GITHUB_RELEASES_PAGE)))
+        row.addWidget(self.btn_page)
+
+        dl = info.get("download_url") or ""
+        if dl:
+            self.btn_dl = PrimaryPushButton(FluentIcon.DOWNLOAD, "前往下载", self)
+            self.btn_dl.clicked.connect(
+                lambda: QDesktopServices.openUrl(QUrl(dl)))
+            row.addWidget(self.btn_dl)
+        self.btn_later = PushButton("稍后", self)
+        self.btn_later.clicked.connect(self.accept)
+        row.addWidget(self.btn_later)
+        lay.addLayout(row)
+
+    def closeEvent(self, event):
+        self._remember_skip()
+        super().closeEvent(event)
+
+    def accept(self):
+        self._remember_skip()
+        super().accept()
+
+    def _remember_skip(self):
+        try:
+            if self.chk_skip.isChecked():
+                tag = self.info.get("tag") or ""
+                if tag:
+                    SETTINGS["skip_update_version"] = tag
+                    save_settings()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # 数据层：抓取与解析
 # ---------------------------------------------------------------------------
 class NetBian:
     """彼岸桌面数据抓取器"""
 
+    # 视为 WAF 拦截的状态码：遇到时切换浏览器指纹组重试
+    _BLOCK_CODES = (403, 405, 429)
+
     def __init__(self):
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
         self._current_search_id = ""
+        self._ua_idx = 0            # 当前指纹组下标
+        self._last_html_at = 0.0    # 上次 HTML 请求时间，用于节流
+
+    def _current_profile(self):
+        return BROWSER_PROFILES[self._ua_idx]
+
+    def _use_profile(self, idx):
+        """切换指纹组：UA / Sec-Ch-Ua / TLS 指纹三者成套同步替换"""
+        self._ua_idx = idx % len(BROWSER_PROFILES)
+        p = BROWSER_PROFILES[self._ua_idx]
+        self.session.headers["User-Agent"] = p["ua"]
+        self.session.headers["Sec-Ch-Ua"] = p["ch_ua"]
+        return p
+
+    def _throttle_html(self):
+        """HTML 请求之间保持 0.3~1.0s 随机间隔，避免连续请求触发频率规则"""
+        wait = random.uniform(0.3, 1.0) - (time.time() - self._last_html_at)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_html_at = time.time()
 
     def get_html(self, url, timeout=20, retry=2, referer=None):
         """
         获取 HTML。
         - referer: 自定义 Referer；默认根据 url 推断（分类页Referer用首页，减少WAF拦截）。
-        - retry: 失败后重试次数，带随机延迟。
+        - retry: 失败后重试次数；遇到 403/405/429 会轮换指纹组后重试。
         """
-        import time
-        import random
-
         if referer is None:
             # 分类/详情/搜索页：Referer 用首页，更像正常浏览
             referer = BASE_URL + "/index.htm"
 
         last = None
         req_headers = {"Referer": referer}
-        kwargs = {"timeout": timeout, "headers": req_headers}
-        if _HAS_CURL_CFFI:
-            kwargs["impersonate"] = "chrome120"
 
         for i in range(retry + 1):
+            kwargs = {"timeout": timeout, "headers": req_headers}
+            if _HAS_CURL_CFFI:
+                kwargs["impersonate"] = self._current_profile()["impersonate"]
+
+            self._throttle_html()
             try:
                 resp = self.session.get(url, **kwargs)
-                resp.raise_for_status()
-                # 网站为 GBK 编码
-                if resp.encoding and resp.encoding.lower() != "gbk":
-                    try:
-                        return resp.content.decode("gbk")
-                    except Exception:
-                        return resp.text
-                return resp.text
             except Exception as e:  # noqa
                 last = e
                 if i < retry:
                     time.sleep(random.uniform(0.8, 2.0))
+                continue
+
+            if resp.status_code in self._BLOCK_CODES and i < retry:
+                # 疑似 WAF 拦截：换下一组指纹再试（UA/Sec-Ch-Ua/TLS 一起换）
+                last = RuntimeError(f"HTTP {resp.status_code}")
+                self._use_profile(self._ua_idx + 1)
+                time.sleep(random.uniform(0.8, 2.0))
+                continue
+
+            try:
+                resp.raise_for_status()
+            except Exception as e:  # noqa
+                last = e
+                if i < retry:
+                    time.sleep(random.uniform(0.8, 2.0))
+                continue
+
+            # 网站为 GBK 编码
+            if resp.encoding and resp.encoding.lower() != "gbk":
+                try:
+                    return resp.content.decode("gbk")
+                except Exception:
+                    return resp.text
+            return resp.text
         raise last
 
     def get_bytes(self, url, timeout=30, referer=BASE_URL + "/index.htm"):
         headers = {"Referer": referer}
         kwargs = {"timeout": timeout, "headers": headers}
         if _HAS_CURL_CFFI:
-            kwargs["impersonate"] = "chrome120"
+            kwargs["impersonate"] = self._current_profile()["impersonate"]
         resp = self.session.get(url, **kwargs)
         resp.raise_for_status()
         return resp.content
@@ -841,8 +1127,9 @@ class NetBian:
             "headers": {"Referer": BASE_URL + "/index.htm"},
         }
         if _HAS_CURL_CFFI:
-            post_kwargs["impersonate"] = "chrome120"
+            post_kwargs["impersonate"] = self._current_profile()["impersonate"]
 
+        self._throttle_html()
         resp = self.session.post(BASE_URL + "/e/search/index.php", **post_kwargs)
         resp.raise_for_status()
         url = resp.url  # 形如 /search/{id}-0.html
@@ -910,6 +1197,7 @@ class Bridge(QObject):
     # 定时自动切换壁纸
     auto_switch_done = Signal(str)                 # title
     auto_switch_failed = Signal(str)
+    update_checked = Signal(object)                # {"ok", "manual", "info"|"error"}
 
 
 bridge = Bridge()
@@ -935,7 +1223,11 @@ class WallpaperCard(CardWidget):
         self.thumb_url = thumb_url
         self.detail_url = detail_url
 
-        self.setFixedSize(238, 198)
+        self._card_w = 238
+        self._thumb_data = None
+        self._thumb_pm = None          # 原始像素图（解码一次，resize 只重缩放不解码）
+        self._thumb_key = None         # 上次缩放对应的 (w, h)，尺寸没变就不重算
+        self.setFixedSize(238, 178)   # 标题区收紧到 26px，20 张 4 行可一屏显示
         self.setCursor(Qt.PointingHandCursor)
 
         lay = QVBoxLayout(self)
@@ -953,6 +1245,7 @@ class WallpaperCard(CardWidget):
         self.title_label = QLabel(self._ellipsis(title))
         self.title_label.setObjectName("cardTitle")
         self.title_label.setAlignment(Qt.AlignCenter)
+        self.title_label.setFixedHeight(26)
         self.title_label.setToolTip(title)
         # 根据主题设置黑/白文字，确保浅色/深色下都有足够对比度
         self._update_text_color()
@@ -970,13 +1263,41 @@ class WallpaperCard(CardWidget):
         return s if len(s) <= n else s[:n] + "…"
 
     def set_thumb(self, data: bytes):
+        self._thumb_data = data
         pm = QPixmap()
         if pm.loadFromData(data):
-            scaled = pm.scaled(
-                self.img_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self.img_label.setPixmap(scaled)
+            self._thumb_pm = pm          # 只解码这一次
+            self._thumb_key = None       # 新图 → 需要重新缩放
+            self._render_thumb()
         else:
             self.img_label.setText("加载失败")
+
+    def _render_thumb(self):
+        pm = self._thumb_pm
+        if pm is None or pm.isNull():
+            return
+        size = self.img_label.size()
+        key = (size.width(), size.height())
+        if self._thumb_key == key and self.img_label.pixmap() is not None \
+                and not self.img_label.pixmap().isNull():
+            return                       # 目标尺寸没变，复用已缩放结果
+        scaled = pm.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.img_label.setPixmap(scaled)
+        self._thumb_key = key
+
+    def set_card_width(self, w):
+        """按可用列宽自适应卡片：图片等比缩放、标题按宽度截断、高度同步计算。"""
+        w = int(max(140, w))
+        inner = w - 16                       # 左右各 8px 内边距
+        img_h = max(70, round(128 * inner / 222))
+        h = img_h + 50                       # 50 = 上下边距 16 + 间距 8 + 标题区 26
+        if w == self._card_w and h == self.height():
+            return
+        self._card_w = w
+        self.setFixedSize(w, h)
+        self.img_label.setFixedSize(inner, img_h)
+        self.title_label.setText(self._ellipsis(self.title, max(10, inner // 12)))
+        self._render_thumb()                 # 已加载的缩略图按新尺寸重缩放
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1408,12 +1729,26 @@ class WallpaperPage(QWidget):
 
         # 监听 grid_host 自身的尺寸变化（scroll 内部 resize 时不会触发 page.resizeEvent）
         self.grid_host.installEventFilter(self)
-        # 首次进入页面时延后重排一次，保证拿到正确的 viewport 宽度
-        QTimer.singleShot(0, self._relayout)
+        # 侧栏收起/展开动画期间会连续触发 resize：重排用 80ms 计时器合并，
+        # 动画过程中不重排，动画结束只算一次 → 不再每帧拆装 20 张卡片
+        self._relayout_timer = QTimer(self)
+        self._relayout_timer.setSingleShot(True)
+        self._relayout_timer.setInterval(80)
+        self._relayout_timer.timeout.connect(self._apply_relayout)
+        self._relayout_timer.start()
 
     # ---------- 自适应布局 ----------
     def _relayout(self):
-        """根据当前可用宽度重排 grid 列数（建议通过 QTimer.singleShot 延迟调用）"""
+        """请求重排：重置计时器，连续 resize（如侧栏动画）只在结束时执行一次。"""
+        self._relayout_timer.start()
+
+    def _apply_relayout(self):
+        """固定 5 列（20 张 = 4 行 × 5 列），卡片宽度随可用空间自适应。
+
+        宽度按视口宽铺满 5 列；同时用视口高反推卡片上限，保证 4 行一定装得下
+        —— 否则侧栏收起后视口变宽，卡片等比变高，底部会冒出纵向滚动条。
+        列数固定，所以只改卡片尺寸，不再拆装 grid（省掉重排开销与闪烁）。
+        """
         if self.grid.count() == 0:
             return
         cards = []
@@ -1426,28 +1761,37 @@ class WallpaperPage(QWidget):
                 cards.append(w)
         if not cards:
             return
-        # 用 scroll viewport 的宽度，比 grid_host.width() 更准确（不含滚动条边距）
-        viewport_w = max(1, self.scroll.viewport().width())
+        cols = GRID_COLS
         spacing = self.grid.spacing()
-        card_w = 238  # WallpaperCard 固定宽度
-        cols = max(1, (viewport_w + spacing) // (card_w + spacing))
-        # 清空再按新列数放回
-        while self.grid.count():
-            self.grid.takeAt(0)
-        for i, card in enumerate(cards):
-            r, c = divmod(i, cols)
-            self.grid.addWidget(card, r, c)
+        vp_w = max(1, self.scroll.viewport().width())
+        vp_h = max(1, self.scroll.viewport().height())
+
+        # 1) 宽度约束：5 列铺满视口
+        card_w = (vp_w - spacing * (cols - 1)) // cols
+        # 2) 高度约束：按 4 行算上限（不足 4 行时卡片也不放大，翻页视觉一致）
+        rows = 4
+        max_h = (vp_h - spacing * (rows - 1) - 2) // rows   # -2 留余量，避免边界出滚动条
+        # 由 h = img_h + 50、img_h = 128*(w-16)/222 反推允许的最大宽度
+        w_by_h = int((max_h - 50) * 222 / 128) + 16
+        card_w = max(140, int(min(card_w, w_by_h)))
+        # 兜底：四舍五入可能多 1px，逐级回退直到 4 行确定装得下
+        while card_w > 140:
+            img_h = max(70, round(128 * (card_w - 16) / 222))
+            if img_h + 50 <= max_h:
+                break
+            card_w -= 1
+        for card in cards:
+            card.set_card_width(card_w)
 
     def eventFilter(self, obj, event):
-        """grid_host Resize 时延后重排（scroll 内部 resize 不会触发 page.resizeEvent）"""
+        """grid_host Resize 时合并重排（scroll 内部 resize 不会触发 page.resizeEvent）"""
         if obj is self.grid_host and event.type() == QEvent.Resize:
-            QTimer.singleShot(0, self._relayout)
+            self._relayout()
         return super().eventFilter(obj, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        # 延后一帧再读 viewport 宽度，避免布局未传播读到旧值
-        QTimer.singleShot(0, self._relayout)
+        self._relayout()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1465,7 +1809,7 @@ class WallpaperPage(QWidget):
                     pass
         except Exception:
             pass
-        QTimer.singleShot(0, self._relayout)
+        self._relayout()
 
 
 # ---------------------------------------------------------------------------
@@ -1611,14 +1955,24 @@ class _AboutBadge(QWidget):
 class _AboutPill(QWidget):
     """版本胶囊：主题主色淡底 + 主色文字，圆角。"""
 
-    def __init__(self, text=APP_VERSION_DISPLAY, parent=None):
+    def __init__(self, text=None, parent=None):
         super().__init__(parent)
-        self._text = text
+        self._text = text or ("V" + APP_VERSION)
         f = self.font()
         f.setPointSizeF(max(9.5, f.pointSizeF()))
         self.setFont(f)
         self.setFixedHeight(24)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+    def set_text(self, text):
+        """更新胶囊文本（GitHub 同步到实际 tag 后调用），并按新文本重算宽度。"""
+        text = str(text or "")
+        if not text or text == self._text:
+            return
+        self._text = text
+        self.setFixedWidth(self.sizeHint().width())
+        self.updateGeometry()
+        self.update()
 
     def paintEvent(self, e):
         from PySide6.QtGui import QPainter, QColor
@@ -1886,6 +2240,16 @@ class SettingPage(FluentScrollArea):
         self.group_sys.addSettingCard(self.card_clear_cache)
         root.addWidget(self.group_sys)
 
+        # ---- 软件更新 ----
+        self.group_update = SettingCardGroup("软件更新", self)
+        self.card_update = PushSettingCard(
+            "检查更新", FluentIcon.UPDATE, "版本检测",
+            f"当前版本 V{APP_VERSION} · 检测 GitHub 上是否有新版本并查看更新日志",
+            self)
+        self.card_update.clicked.connect(self._check_update)
+        self.group_update.addSettingCard(self.card_update)
+        root.addWidget(self.group_update)
+
         # ---- 关于软件 ----
         self.group_about = SettingCardGroup("关于软件", self)
         about_card = CardWidget(self)
@@ -1903,8 +2267,9 @@ class SettingPage(FluentScrollArea):
         app_title.setAlignment(Qt.AlignHCenter)
         about_lay.addWidget(app_title, 0, Qt.AlignHCenter)
 
-        # 版本徽标（居中胶囊）
-        pill = _AboutPill(APP_VERSION_DISPLAY, about_card)
+        # 版本徽标（居中胶囊）：完整版本号，初值取本地常量，运行时与 GitHub Release 同步
+        _pill_text, _date_text = _about_release_text(APP_VERSION, "")
+        pill = _AboutPill(_pill_text, about_card)
         pill_row = QHBoxLayout()
         pill_row.setSpacing(4)
         pill_row.addStretch(1)
@@ -1912,10 +2277,12 @@ class SettingPage(FluentScrollArea):
         pill_row.addStretch(1)
         about_lay.addLayout(pill_row)
 
-        # 作者 · 日期（正文居中）
-        info = BodyLabel("作者：你的大大大魔头　·　2026 年 09 月", about_card)
-        info.setAlignment(Qt.AlignHCenter)
-        about_lay.addWidget(info, 0, Qt.AlignHCenter)
+        # 作者 · 更新日期（正文居中）：日期与 GitHub 上该版本的发布日期同步
+        self._about_pill = pill
+        self._about_info = BodyLabel("", about_card)
+        self._about_info.setAlignment(Qt.AlignHCenter)
+        self._set_about_text(_pill_text, _date_text)
+        about_lay.addWidget(self._about_info, 0, Qt.AlignHCenter)
 
         # 数据来源鸣谢（弱化居中）
         credit = CaptionLabel("数据来源：彼岸图网（鸣谢）", about_card)
@@ -1933,6 +2300,43 @@ class SettingPage(FluentScrollArea):
         root.addWidget(self.group_about)
 
         root.addStretch(1)
+
+    # ---------- 版本检测 ----------
+    def _set_about_text(self, version_text, date_text):
+        """刷新「关于软件」的版本胶囊与「更新于 …」日期文案"""
+        try:
+            self._about_pill.set_text(version_text)
+        except Exception:
+            pass
+        try:
+            line = "作者：你的大大大魔头"
+            if date_text:
+                line += f"　·　更新于 {date_text}"
+            self._about_info.setText(line)
+        except Exception:
+            pass
+
+    def sync_about_release(self, tag=None, published_at=None):
+        """用 GitHub 上该版本的 Release 实际 tag / 发布日期同步「关于软件」。
+
+        取不到（离线、限流、tag 未发布）时保持本地兜底常量，不弹错。
+        """
+        version_text, date_text = _about_release_text(tag or APP_VERSION,
+                                                      published_at)
+        self._set_about_text(version_text, date_text)
+
+    def _check_update(self):
+        """设置页「检查更新」按钮：交给主窗口在后台线程查询 GitHub"""
+        win = self.window()
+        if hasattr(win, "check_update"):
+            win.check_update(manual=True)
+
+    def set_update_status(self, text):
+        """更新「版本检测」卡片的副标题（主窗口检测完成后回调）"""
+        try:
+            self.card_update.contentLabel.setText(text)
+        except Exception:
+            pass
 
     # ---------- 分类数据 ----------
     def set_categories(self, cats):
@@ -2467,11 +2871,15 @@ class MainWindow(FluentWindow):
         self.cur_cate = ""        # slug，空 = 全部
         self.search_id = ""
         self.search_kw = ""
+        self._search_src_size = 0   # 搜索结果源页条目数，用于 20 条/页偏移切分
         self.cur_page = 1
         self.total_pages = 1
         self.loading = False
         self._offline = False        # 站方风控/网络失败时的本地缓存态
         self._offline_retry = False # 离线自动重试定时器是否已排队
+        self._update_checking = False   # 版本检测请求进行中
+        self._latest_release = None     # 最近一次检测到的新版本信息
+        self._update_dialog = None      # 更新弹窗引用，防 GC
         self._previews = set()   # 保持预览对话框引用，防止被 GC
         self._dark = (SETTINGS["theme"] == "dark")
         self._really_quit = False
@@ -2538,6 +2946,100 @@ class MainWindow(FluentWindow):
             if self.mode == "home":
                 self._load_page(1)
         threading.Thread(target=_init_load, daemon=True).start()
+
+        # 启动 4 秒后静默检查一次 GitHub 是否有新版本（不阻塞启动，失败不打扰）
+        QTimer.singleShot(4000, lambda: self.check_update(manual=False))
+
+    # ---------- 版本检测 ----------
+    def check_update(self, manual=False):
+        """查询 GitHub 最新 Release；manual=True 时无论结果如何都给提示。"""
+        if self._update_checking:
+            if manual:
+                notify(self, "info", "正在检查更新", "请稍候…")
+            return
+        self._update_checking = True
+        if manual:
+            try:
+                self.setting_page.card_update.button.setText("检测中…")
+                self.setting_page.card_update.button.setEnabled(False)
+            except Exception:
+                pass
+        threading.Thread(target=self._update_worker, args=(manual,),
+                         daemon=True).start()
+
+    def _update_worker(self, manual):
+        try:
+            info = UpdateChecker.fetch_latest()
+        except Exception as e:  # noqa
+            about = UpdateChecker.fetch_release_by_tag("v" + APP_VERSION)
+            bridge.update_checked.emit({"ok": False, "manual": manual,
+                                        "error": str(e), "about": about})
+            return
+        # 同步「关于软件」：优先用当前版本自身的 Release（tag / 发布日期）；
+        # 最新 Release 恰好就是本版本时直接复用，否则按 tag 单独查一次
+        about = None
+        if (info.get("version") or "") == APP_VERSION:
+            about = {"tag": info.get("tag"),
+                     "published_at": info.get("published_at")}
+        else:
+            about = UpdateChecker.fetch_release_by_tag("v" + APP_VERSION)
+        bridge.update_checked.emit({"ok": True, "manual": manual, "info": info,
+                                    "about": about})
+
+    def _on_update_checked(self, res):
+        self._update_checking = False
+        sp = getattr(self, "setting_page", None)
+        if sp is not None:
+            try:
+                sp.card_update.button.setText("检查更新")
+                sp.card_update.button.setEnabled(True)
+            except Exception:
+                pass
+        if not res.get("ok"):
+            # 即便「检查更新」失败，若按 tag 拿到了本版本的 Release 信息也照常同步
+            about = res.get("about")
+            if about and sp is not None:
+                sp.sync_about_release(about.get("tag"), about.get("published_at"))
+            if res.get("manual"):
+                msg = str(res.get("error") or "未知错误")
+                notify(self, "error", "检查更新失败",
+                       f"无法获取 GitHub 版本信息：{msg[:90]}", 5000)
+            return
+        about = res.get("about")
+        if about and sp is not None:
+            sp.sync_about_release(about.get("tag"), about.get("published_at"))
+        info = res.get("info") or {}
+        remote_v = info.get("version") or ""
+        if not _is_newer_version(remote_v, APP_VERSION):
+            if sp is not None:
+                sp.set_update_status(f"当前版本 V{APP_VERSION}，已是最新")
+            if res.get("manual"):
+                notify(self, "success", "已是最新版本",
+                       f"当前 V{APP_VERSION}，GitHub 上暂无新版本")
+            return
+        self._latest_release = info
+        tag = info.get("tag") or ("v" + remote_v)
+        if sp is not None:
+            sp.set_update_status(f"发现新版本 {tag} · 点击查看更新日志并下载")
+        # 自动检测时若用户勾过「不再提醒此版本」，则只在设置页留状态，不弹窗
+        if not res.get("manual") and SETTINGS.get("skip_update_version") == tag:
+            return
+        self._show_update_dialog()
+
+    def _show_update_dialog(self):
+        info = self._latest_release
+        if not info:
+            return
+        try:
+            if self._update_dialog is not None and widget_alive(self._update_dialog):
+                self._update_dialog.close()
+        except Exception:
+            pass
+        dlg = UpdateDialog(info, self)
+        self._update_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     # ---------- UI ----------
     def _build_ui(self):
@@ -2609,6 +3111,7 @@ class MainWindow(FluentWindow):
         bridge.card_wallpaper_failed.connect(self._on_card_wallpaper_failed)
         bridge.auto_switch_done.connect(self._on_auto_switch_done)
         bridge.auto_switch_failed.connect(self._on_auto_switch_failed)
+        bridge.update_checked.connect(self._on_update_checked)
 
         p = self.page
         p.search_edit.searchSignal.connect(self._do_search)
@@ -2715,7 +3218,8 @@ class MainWindow(FluentWindow):
         try:
             sid, items, page, total = self.net.search(kw)
             self.search_id = sid  # 先记录，供翻页使用
-            bridge.list_loaded.emit((items, 1, total))
+            self._search_src_size = max(1, len(items))   # 搜索结果源页条目数（实测 17）
+            self._fetch_search_page(1)
         except Exception as e:  # noqa
             bridge.list_failed.emit(str(e))
 
@@ -2754,16 +3258,57 @@ class MainWindow(FluentWindow):
         self.cur_page = page
         self.loading = True
         self.page.page_info.setText(f"正在加载第 {page} 页…")
-        url = self._make_list_url(page)
-        threading.Thread(target=self._fetch_list_worker, args=(url, page),
+        threading.Thread(target=self._fetch_list_worker, args=(page,),
                          daemon=True).start()
 
-    def _fetch_list_worker(self, url, page):
+    def _fetch_list_worker(self, page):
         try:
-            items, p, total = self.net.fetch_list(url)
-            bridge.list_loaded.emit((items, page, total))
+            if self.mode == "search":
+                self._fetch_search_page(page)
+                return
+            # 首页/分类：每 UI 页合并 2 个源页（各约 10 条），去重后正好 20 张
+            per = SOURCE_PAGES_PER_UI_PAGE
+            first = (page - 1) * per + 1
+            items, seen, src_total = [], set(), 1
+            for off in range(per):
+                url = self._make_list_url(first + off)
+                try:
+                    part, _cur, total = self.net.fetch_list(url)
+                except Exception:  # noqa
+                    if off == 0:
+                        raise
+                    break            # 末页不足 2 个源页时容忍
+                src_total = max(src_total, total)
+                for it in part:
+                    if it[2] not in seen:
+                        seen.add(it[2])
+                        items.append(it)
+            total = max(1, (src_total + per - 1) // per)
+            bridge.list_loaded.emit((items[:PAGE_SIZE], page, total))
         except Exception as e:  # noqa
             bridge.list_failed.emit(str(e))
+
+    def _fetch_search_page(self, page):
+        """搜索：源页约 17 条/页（不齐整），按 20 条/页做偏移切分，保证本页 20 张。"""
+        src_size = max(1, getattr(self, "_search_src_size", 0) or 17)
+        start = (page - 1) * PAGE_SIZE              # 目标起始条目（0 基）
+        src0 = start // src_size + 1                # 起始源页（1 基）
+        skip = start % src_size                     # 该源页内偏移
+        items, seen, src_total, p = [], set(), 1, src0
+        while len(items) < PAGE_SIZE:
+            part, _cur, total = self.net.fetch_list(self._make_list_url(p))
+            src_total = max(src_total, total)
+            if p == src0 and skip:
+                part = part[skip:]
+            for it in part:
+                if it[2] not in seen:
+                    seen.add(it[2])
+                    items.append(it)
+            if not part or p >= src_total:
+                break
+            p += 1
+        ui_total = max(1, (src_total * src_size + PAGE_SIZE - 1) // PAGE_SIZE)
+        bridge.list_loaded.emit((items[:PAGE_SIZE], page, ui_total))
 
     def _on_list(self, result):
         self.loading = False
@@ -2776,9 +3321,9 @@ class MainWindow(FluentWindow):
         p.page_info.setText(f"共 {self.total_pages} 页 · 本页 {len(items)} 张")
         p.page_edit.setText(str(page))
 
-        # 重建网格
+        # 重建网格（固定 5 列；20 张 → 4 行 × 5 列）
         self._clear_grid()
-        cols = max(1, p.grid_host.width() // 250)
+        cols = GRID_COLS
         for i, (title, thumb, detail) in enumerate(items):
             card = WallpaperCard(title, thumb, detail)
             card.clicked.connect(self._open_preview)
@@ -2789,6 +3334,7 @@ class MainWindow(FluentWindow):
             # 异步加载缩略图
             threading.Thread(target=self._thumb_worker,
                              args=(card.card_id, thumb), daemon=True).start()
+        p._apply_relayout()   # 新卡片立刻按视口宽高定尺寸（列数固定，不拆装 grid）
         p.scroll.verticalScrollBar().setValue(0)
 
     def _on_list_failed(self, msg):
@@ -2821,8 +3367,8 @@ class MainWindow(FluentWindow):
             files.sort(reverse=True)   # 最近缓存的排前面
         except Exception:
             pass
-        files = [fp for _, fp in files[:24]]
-        cols = max(1, p.grid_host.width() // 250)
+        files = [fp for _, fp in files[:PAGE_SIZE]]
+        cols = GRID_COLS
         for i, fp in enumerate(files):
             card = WallpaperCard(f"本地缓存 {i + 1:02d}", "", "")
             card.setCursor(Qt.ArrowCursor)
@@ -2833,6 +3379,7 @@ class MainWindow(FluentWindow):
             except Exception:
                 pass
             p.grid.addWidget(card, i // cols, i % cols)
+        p._apply_relayout()
         p.page_edit.setText("1")
         p.scroll.verticalScrollBar().setValue(0)
         return len(files)
