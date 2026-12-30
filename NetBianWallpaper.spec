@@ -14,6 +14,8 @@ import os, sys
 hiddenimports += ['ssl', '_ssl', 'certifi', 'charset_normalizer', 'urllib3']
 tmp_ret = collect_all('certifi')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+# 多尺寸应用图标：运行时从 _MEIPASS 读取，供窗口 / 任务栏 / 托盘使用
+datas += [('app.ico', '.')]
 # PyInstaller 在执行 spec 时会替换 sys 模块，导致 base_executable 缺失；
 # 这里用回退链兼容各种启动方式。
 _base_exe = getattr(sys, 'base_executable', None) or getattr(sys, '_base_executable', None) or sys.executable

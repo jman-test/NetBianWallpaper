@@ -74,16 +74,33 @@ python wallpaper.py
 
 ---
 
+## 💾 下载安装
+
+到 [Releases](https://github.com/jman-test/NetBianWallpaper/releases) 下载最新安装包 `NetBianWallpaper-Setup-x.y.z.exe`：
+
+- 安装向导可**自选安装目录**（默认 `%LOCALAPPDATA%\Programs\NetBianWallpaper`，无需管理员权限）；
+- 安装完成即在安装目录生成 `cache\`（壁纸缓存）、`config\settings.json`（配置文件），并创建开始菜单 / 桌面快捷方式；
+- 卸载时自动清理 `cache\`、`config\` 与快捷方式；
+- 若从旧版升级，原来的设置会自动迁移到 `config\settings.json`。
+
+> 也可以直接下载便携版 `NetBianWallpaper.exe` 双击运行，程序会在所在目录生成 `cache\` 与 `config\settings.json`。
+
+---
+
 ## 📦 打包为 EXE
 
-项目使用 [PyInstaller](https://pyinstaller.org/) 打包为单文件 Windows 可执行程序：
+项目使用 [PyInstaller](https://pyinstaller.org/) 打包为单文件 Windows 可执行程序，再用 [Inno Setup](https://jrsoftware.org/isinfo.php) 生成安装包：
 
 ```bash
 pip install pyinstaller
 pyinstaller NetBianWallpaper.spec --noconfirm --clean
+# 生成安装包（需安装 Inno Setup 6，ISCC.exe 在 PATH 中或改用完整路径）
+ISCC.exe installer\NetBianWallpaper.iss
 ```
 
-打包产物位于 `dist/NetBianWallpaper.exe`。
+打包产物：
+- `dist/NetBianWallpaper.exe`（便携版）
+- `dist/NetBianWallpaper-Setup-x.y.z.exe`（安装包，安装脚本见 `installer/NetBianWallpaper.iss`）
 
 ---
 
@@ -94,9 +111,13 @@ NetBianWallpaper/
 ├── wallpaper.py              # 主程序入口（界面 + 业务逻辑）
 ├── app_icon.py               # 应用图标模块（内嵌 PNG）
 ├── NetBianWallpaper.spec     # PyInstaller 打包配置
-├── app.ico                   # 可执行文件图标
+├── app.ico                   # 可执行文件图标（多尺寸）
+├── installer/
+│   ├── NetBianWallpaper.iss  # Inno Setup 安装脚本
+│   └── default_settings.json # 安装时写入的默认配置
 └── dist/
-    └── NetBianWallpaper.exe  # 打包产物
+    ├── NetBianWallpaper.exe              # 便携版
+    └── NetBianWallpaper-Setup-x.y.z.exe  # 安装包
 ```
 
 ---

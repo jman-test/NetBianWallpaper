@@ -6,7 +6,7 @@
 """
 
 # 版本号（单一来源：修改 APP_VERSION 即可，界面显示与 Release tag 均由此派生）
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 # 发布日期兜底值（与 GitHub Release 保持一致；运行时由 GitHub 上该版本的 Release 实际 tag / published_at 同步覆盖）
 APP_RELEASE_DATE = "2026-12-30"
 
@@ -191,17 +191,224 @@ def _app_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _pick_data_root():
+    """运行数据根目录（缓存 / 配置）。
+
+    安装版取安装目录，让 cache、config、settings.json 都落在安装目录下；
+    若安装目录不可写（例如管理员装到 Program Files、普通用户运行），
+    自动退回 %LOCALAPPDATA%\\NetBianWallpaper，避免写盘失败。
+    """
+    base = _app_dir()
+    try:
+        probe_dir = os.path.join(base, "cache")
+        os.makedirs(probe_dir, exist_ok=True)
+        probe = os.path.join(probe_dir, ".write_probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        return base
+    except Exception:
+        root = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                            "NetBianWallpaper")
+        try:
+            os.makedirs(root, exist_ok=True)
+        except Exception:
+            pass
+        return root
+
+
+DATA_ROOT = _pick_data_root()
+
 # 本地缓存目录（缩略图 / 预览原图）
-CACHE_DIR = os.path.join(_app_dir(), "cache")
+CACHE_DIR = os.path.join(DATA_ROOT, "cache")
+
+# 配置目录（设置文件 settings.json 存放处）
+CONFIG_DIR = os.path.join(DATA_ROOT, "config")
 
 # 设置文件（下载目录等）
-SETTINGS_FILE = os.path.join(_app_dir(), "settings.json")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+
+# 旧版设置文件位置（v1.0.3 及之前放在程序根目录），启动时自动迁移
+LEGACY_SETTINGS_FILE = os.path.join(DATA_ROOT, "settings.json")
 
 # 全局下载目录（可通过设置页修改）
 download_dir = os.path.join(os.path.expanduser("~"), "Pictures", "NetBianWallpapers")
 
 import ctypes
 from ctypes import wintypes
+
+_APP_ICON_CACHE = None
+
+
+def _find_ico_path():
+    """查找随程序分发的多尺寸 app.ico（打包后在 _MEIPASS / 安装目录），找不到返回空串"""
+    candidates = []
+    try:
+        base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+        candidates.append(os.path.join(base, "app.ico"))
+    except Exception:
+        pass
+    try:
+        candidates.append(os.path.join(_app_dir(), "app.ico"))
+    except Exception:
+        pass
+    for p in candidates:
+        try:
+            if os.path.isfile(p):
+                return p
+        except Exception:
+            continue
+    return ""
+
+
+def _load_app_icon():
+    """应用图标：优先加载随程序分发的多尺寸 app.ico（16~256 px）。
+
+    只塞一张 256px PNG 时，任务栏 / Alt+Tab 请求小尺寸图标要靠临场缩放，
+    在部分 DPI 与 Windows 11 任务栏下会显示成空白或模糊；直接给标准 ICO
+    各尺寸位图最稳。取不到 ico 时退回内嵌 PNG（app_icon.py）。
+    """
+    global _APP_ICON_CACHE
+    if _APP_ICON_CACHE is not None:
+        return _APP_ICON_CACHE
+    p = _find_ico_path()
+    if p:
+        try:
+            ic = QIcon(p)
+            if not ic.isNull():
+                _APP_ICON_CACHE = ic
+                return ic
+        except Exception:
+            pass
+    try:
+        from app_icon import get_app_icon
+        ic = get_app_icon()
+    except Exception:
+        ic = QIcon()
+    _APP_ICON_CACHE = ic
+    return ic
+
+
+def _set_windows_app_user_model_id():
+    """显式声明 AppUserModelID。
+
+    Windows 11 任务栏按 AppUserModelID 把窗口归属到应用并决定显示哪个图标；
+    不声明时（尤其 PyInstaller 单文件、子进程承载窗口）任务栏按钮可能变成
+    通用空白图标 / 分组错乱，固定到任务栏后图标也会丢。
+    """
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "Jman.NetBianWallpaper")
+    except Exception:
+        pass
+
+
+def _ensure_taskbar_button(win):
+    """确保主窗口在任务栏始终有按钮且带应用图标。
+
+    Qt 无边框顶层窗口默认只有 WS_EX_WINDOWEDGE，Windows 在某些时机（隐藏到托盘
+    再恢复、切换虚拟桌面等）会把它当成无任务栏按钮的窗口，导致任务栏图标消失。
+    这里补上 WS_EX_APPWINDOW（并去掉 WS_EX_TOOLWINDOW），强制出现在任务栏。
+    可重复调用（已设置则不改动，不产生额外重绘）。
+    """
+    try:
+        hwnd = int(win.winId())
+        if not hwnd:
+            return
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        GWL_EXSTYLE = -20
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_TOOLWINDOW = 0x00000080
+        ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        new = (ex | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+        if new != ex:
+            user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new)
+            # 运行时改扩展样式需 SWP_FRAMECHANGED 才会让任务栏重新读取
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            SWP_FRAMECHANGED = 0x0020
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER |
+                                SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    except Exception:
+        pass
+    # 顺带用 Win32 直接给窗口设置大/小图标（任务栏显示的就是这两个句柄）
+    _apply_native_window_icon(win, force=True)
+
+
+def _apply_native_window_icon(win, force=False):
+    """用 Win32 WM_SETICON 给窗口设置标准尺寸的大/小 HICON。
+
+    Qt 的 setWindowIcon 在打包后的单文件程序里给任务栏提供的图标句柄有时
+    不被任务栏采用（任务栏按钮退回系统默认的空白窗口图标）。这里按窗口 DPI
+    从 app.ico 用 LoadImage 加载 32px / 16px 标准 HICON，显式写入
+    ICON_BIG / ICON_SMALL / ICON_SMALL2，与原生 Win32 程序完全一致。
+    只执行一次（成功后在窗口对象上做标记）。
+    """
+    try:
+        hwnd = int(win.winId())
+        if not hwnd or (getattr(win, "_native_icon_done", False) and not force):
+            return
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetDpiForWindow.restype = ctypes.c_uint
+        user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+        try:
+            dpi = int(user32.GetDpiForWindow(hwnd)) or 96
+        except Exception:
+            dpi = 96
+        # 个别环境下 GetDpiForWindow 返回异常值，钳制到合理区间（96=100%，192=200%）
+        if dpi < 72 or dpi > 480:
+            dpi = 96
+        big_sz = max(16, int(round(32 * dpi / 96.0)))
+        small_sz = max(16, int(round(16 * dpi / 96.0)))
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        LR_SHARED = 0x8000
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.LoadImageW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_uint,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        ico = _find_ico_path()
+        big = small = None
+        if ico:
+            big = user32.LoadImageW(None, ico, IMAGE_ICON, big_sz, big_sz,
+                                    LR_LOADFROMFILE | LR_SHARED)
+            small = user32.LoadImageW(None, ico, IMAGE_ICON, small_sz, small_sz,
+                                      LR_LOADFROMFILE | LR_SHARED)
+        if not big or not small:
+            # 兜底：直接取 exe 内嵌图标资源（打包后的 exe 带 --icon）
+            try:
+                sh = ctypes.WinDLL("shell32")
+                hb = wintypes.HICON()
+                hs = wintypes.HICON()
+                if sh.ExtractIconExW(sys.executable, 0, ctypes.byref(hb),
+                                     ctypes.byref(hs), 1):
+                    big = big or hb.value
+                    small = small or hs.value
+            except Exception:
+                pass
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint,
+                                        ctypes.c_size_t, ctypes.c_ssize_t]
+        WM_SETICON = 0x0080
+        # 注意：只能设置 wParam=0（ICON_SMALL）与 1（ICON_BIG）；
+        # wParam=2 不是 WM_SETICON 的合法索引，发送会把大图标也覆盖成小图标。
+        if small:
+            user32.SendMessageW(hwnd, WM_SETICON, 0, small)  # ICON_SMALL（任务栏 / 标题栏）
+        if big:
+            user32.SendMessageW(hwnd, WM_SETICON, 1, big)    # ICON_BIG（Alt+Tab / 任务视图）
+        if big or small:
+            # 通知任务栏重新读取窗口图标（任务栏按钮已创建时只改 WM_SETICON 不一定刷新）
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                                0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+            win._native_icon_done = True
+    except Exception:
+        pass
 
 
 # 运行期设置（主题 / 定时切换 / 托盘），随 settings.json 持久化
@@ -350,12 +557,22 @@ def _migrate_glass_legacy(cfg):
 
 
 def load_settings():
-    """从 settings.json 加载设置"""
+    """从 config/settings.json 加载设置。
+
+    兼容旧版：若 config/settings.json 不存在而程序根目录有 settings.json，
+    读取旧文件并迁移到 config 目录。
+    """
     global download_dir
-    if not os.path.exists(SETTINGS_FILE):
-        return
+    path = SETTINGS_FILE
+    migrate = False
+    if not os.path.exists(path):
+        if LEGACY_SETTINGS_FILE != path and os.path.exists(LEGACY_SETTINGS_FILE):
+            path = LEGACY_SETTINGS_FILE
+            migrate = True
+        else:
+            return
     try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     except Exception:
         return
@@ -432,6 +649,14 @@ def load_settings():
             SETTINGS["dark_schedule"] = ds
     except Exception:
         pass
+    if migrate:
+        # 旧版根目录 settings.json → 迁移到 config/settings.json，随后删除旧文件
+        save_settings()
+        try:
+            if os.path.exists(LEGACY_SETTINGS_FILE) and os.path.exists(SETTINGS_FILE):
+                os.remove(LEGACY_SETTINGS_FILE)
+        except Exception:
+            pass
 
 
 def save_settings():
@@ -455,6 +680,7 @@ def save_settings():
         }),
     }
     try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
     except Exception:
@@ -562,6 +788,7 @@ def _current_tz_offset_hours():
 
 def ensure_cache_dir():
     os.makedirs(CACHE_DIR, exist_ok=True)
+    os.makedirs(CONFIG_DIR, exist_ok=True)
 
 
 def clean_filename(title):
@@ -792,11 +1019,18 @@ class UpdateChecker:
             raise RuntimeError("仓库暂无 Release 记录")
         tag = (d.get("tag_name") or "").strip()
         assets = d.get("assets") or []
+        # 优先下载安装包（文件名含 Setup），其次任意 exe，最后取第一个附件
         dl = ""
         for a in assets:
-            if str(a.get("name", "")).lower().endswith(".exe"):
+            n = str(a.get("name", "")).lower()
+            if n.endswith(".exe") and "setup" in n:
                 dl = a.get("browser_download_url") or ""
                 break
+        if not dl:
+            for a in assets:
+                if str(a.get("name", "")).lower().endswith(".exe"):
+                    dl = a.get("browser_download_url") or ""
+                    break
         if not dl and assets:
             dl = assets[0].get("browser_download_url") or ""
         return {
@@ -898,7 +1132,8 @@ class UpdateDialog(QDialog):
 
         dl = info.get("download_url") or ""
         if dl:
-            self.btn_dl = PrimaryPushButton(FluentIcon.DOWNLOAD, "前往下载", self)
+            dl_label = "下载安装包" if "setup" in dl.lower() else "前往下载"
+            self.btn_dl = PrimaryPushButton(FluentIcon.DOWNLOAD, dl_label, self)
             self.btn_dl.clicked.connect(
                 lambda: QDesktopServices.openUrl(QUrl(dl)))
             row.addWidget(self.btn_dl)
@@ -3694,7 +3929,9 @@ class MainWindow(FluentWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = None
             return
-        icon = self.windowIcon()
+        icon = _load_app_icon()
+        if icon.isNull():
+            icon = self.windowIcon()
         if icon.isNull():
             icon = QApplication.windowIcon()
         self.tray = QSystemTrayIcon(icon, self)
@@ -3718,6 +3955,8 @@ class MainWindow(FluentWindow):
         self.show()
         self.activateWindow()
         self.raise_()
+        # 从托盘恢复后重新确认任务栏按钮（部分 Windows 版本隐藏再显示会丢任务栏图标）
+        _ensure_taskbar_button(self)
 
     def _quit_app(self):
         self._really_quit = True
@@ -3756,6 +3995,7 @@ class MainWindow(FluentWindow):
             self.showNormal()
             self.raise_()
             self.activateWindow()
+            _ensure_taskbar_button(self)
             # 如果在托盘，也要恢复
             if hasattr(self, "tray") and self.tray:
                 self.tray.show()
@@ -4727,6 +4967,8 @@ def _ensure_single_instance():
 
 
 def main():
+    # 先声明 AppUserModelID（必须在创建任何窗口之前），任务栏图标/分组才稳定归属本程序
+    _set_windows_app_user_model_id()
     # 单实例限制：如有已有实例则激活并退出
     _instance_mutex = _ensure_single_instance()
     ensure_cache_dir()
@@ -4736,13 +4978,15 @@ def main():
     setThemeColor("#0078D4")  # WinUI 3 强调蓝
 
     app.setApplicationName("彼岸桌面壁纸浏览器")
-    try:
-        from app_icon import get_app_icon
-        app.setWindowIcon(get_app_icon())
-    except Exception:
-        pass
+    app_icon = _load_app_icon()
+    app.setWindowIcon(app_icon)
     win = MainWindow()
+    win.setWindowIcon(app_icon)
     win.show()
+    # 等窗口真正显示后补 WS_EX_APPWINDOW，保证任务栏按钮与图标存在
+    QTimer.singleShot(0, lambda: _ensure_taskbar_button(win))
+    # 任务栏按钮创建后可能沿用旧图标，显示完成后再强制刷新一次窗口图标
+    QTimer.singleShot(1200, lambda: _apply_native_window_icon(win, force=True))
     # 命令行参数 --settings 直接跳转到设置页
     if "--settings" in sys.argv:
         win._open_settings()

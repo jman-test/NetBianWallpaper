@@ -22,6 +22,7 @@ dist_fluent/
 
 # ---------- 运行时生成 ----------
 cache/
+config/
 settings.json
 *.log
 

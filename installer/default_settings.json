@@ -1,0 +1,28 @@
+{
+  "download_dir": "",
+  "theme": "light",
+  "auto_switch": {
+    "enabled": false,
+    "mode": "random",
+    "category": "",
+    "interval_min": 30
+  },
+  "minimize_to_tray": true,
+  "skip_update_version": "",
+  "glass": {
+    "enabled": false,
+    "color": "#5E91C7",
+    "blur_radius": 30,
+    "opacity": 0.62,
+    "color_mode": "fixed",
+    "last_manual_color": "#5E91C7"
+  },
+  "dark_schedule": {
+    "enabled": false,
+    "mode": "custom",
+    "start": "20:00",
+    "end": "07:00",
+    "lat": 39.9042,
+    "lon": 116.4074
+  }
+}
