@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="python">
 </p>
 
-> 版本：V1.0 ｜ 作者：你的大大大魔头 ｜ 数据来源：彼岸图网（鸣谢）
+> 版本：V1.0.5 ｜ 作者：你的大大大魔头 ｜ 数据来源：彼岸图网（鸣谢）
 
 ---
 
@@ -81,7 +81,8 @@ python wallpaper.py
 - 安装向导可**自选安装目录**（默认 `%LOCALAPPDATA%\Programs\NetBianWallpaper`，无需管理员权限）；
 - 安装完成即在安装目录生成 `cache\`（壁纸缓存）、`config\settings.json`（配置文件），并创建开始菜单 / 桌面快捷方式；
 - 卸载时自动清理 `cache\`、`config\` 与快捷方式；
-- 若从旧版升级，原来的设置会自动迁移到 `config\settings.json`。
+- 若从旧版升级，原来的设置会自动迁移到 `config\settings.json`；
+- 程序内「设置 → 软件更新」检测到新版本时，可点「下载并安装」自动下载最新安装包并启动安装向导（下载到系统临时目录，失败时退回浏览器下载）。
 
 > 也可以直接下载便携版 `NetBianWallpaper.exe` 双击运行，程序会在所在目录生成 `cache\` 与 `config\settings.json`。
 

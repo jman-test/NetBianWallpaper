@@ -6,9 +6,9 @@
 """
 
 # 版本号（单一来源：修改 APP_VERSION 即可，界面显示与 Release tag 均由此派生）
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 # 发布日期兜底值（与 GitHub Release 保持一致；运行时由 GitHub 上该版本的 Release 实际 tag / published_at 同步覆盖）
-APP_RELEASE_DATE = "2026-12-30"
+APP_RELEASE_DATE = "2026-12-31"
 
 # GitHub 仓库（版本检测：读取最新 Release 的 tag 与正文作为更新日志）
 GITHUB_REPO = "jman-test/NetBianWallpaper"
@@ -992,7 +992,7 @@ def _about_release_text(tag_or_ver, published_at):
 class UpdateChecker:
     """读取 GitHub 最新 Release（公开 API，无需 token）。
 
-    只做"检测 + 展示日志 + 打开下载页"，不自动下载/替换文件。
+    检测 + 展示日志 + 下载安装包；不直接替换正在运行的程序文件。
     """
 
     @staticmethod
@@ -1065,6 +1065,67 @@ class UpdateChecker:
         }
 
 
+# 安装包下载的最小有效体积：避免把 GitHub 的错误页/HTML 当成 exe
+_UPDATE_DL_MIN_SIZE = 1024 * 1024
+
+
+def download_update_installer(url, tag=""):
+    """后台线程：把 Release 安装包下载到系统临时目录，返回本地路径。
+
+    校验 HTTP 200、体积与 PE 头（MZ），失败抛异常；下载过程写 .part 临时文件，
+    成功后再原子替换为目标文件，避免留下半个安装包。
+    """
+    import tempfile
+    url = str(url or "").strip()
+    if not url:
+        raise RuntimeError("下载地址为空")
+    safe_tag = re.sub(r"[^0-9A-Za-z._-]", "_", str(tag or APP_VERSION))
+    dest = os.path.join(tempfile.gettempdir(),
+                        f"NetBianWallpaper-Setup-{safe_tag}.exe")
+    part = dest + ".part"
+    headers = {"Accept": "application/octet-stream",
+               "User-Agent": f"NetBianWallpaper/{APP_VERSION}"}
+
+    def _get(**kw):
+        # curl_cffi.requests / requests 都支持 stream + iter_content
+        return requests.get(url, headers=headers, timeout=(10, 90),
+                            stream=True, **kw)
+
+    try:
+        try:
+            r = _get()
+        except Exception:
+            # 与版本检测一致：代理/安全软件替换证书时放宽校验重试一次
+            r = _get(verify=False)
+        code = getattr(r, "status_code", 0)
+        if code != 200:
+            raise RuntimeError(f"HTTP {code}")
+        total = 0
+        with open(part, "wb") as f:
+            for chunk in r.iter_content(256 * 1024):
+                if chunk:
+                    f.write(chunk)
+                    total += len(chunk)
+        if total < _UPDATE_DL_MIN_SIZE:
+            raise RuntimeError("文件过小，可能不是完整安装包")
+        with open(part, "rb") as f:
+            if f.read(2) != b"MZ":
+                raise RuntimeError("下载内容不是有效的 Windows 程序")
+        try:
+            if os.path.exists(dest):
+                os.remove(dest)
+        except Exception:
+            pass
+        os.replace(part, dest)
+        return dest
+    finally:
+        try:
+            if os.path.exists(part):
+                os.remove(part)
+        except Exception:
+            pass
+
+
 class UpdateDialog(QDialog):
     """发现新版本弹窗：版本号 + GitHub Release 更新日志（Markdown 渲染） + 下载入口。"""
 
@@ -1114,9 +1175,20 @@ class UpdateDialog(QDialog):
             self.browser.setPlainText(body)
         lay.addWidget(self.browser, 1)
 
-        hint = CaptionLabel("下载后直接覆盖原 NetBianWallpaper.exe 即可完成更新", self)
-        hint.setStyleSheet(f"color:{sub}; background:transparent;")
-        lay.addWidget(hint)
+        dl = info.get("download_url") or ""
+        self._dl_url = dl
+        self._dl_tag = info.get("tag") or ""
+        self._downloading = False
+        self._is_setup = dl and "setup" in dl.lower()
+        if self._is_setup:
+            hint_text = "点击「下载并安装」自动下载最新安装包并启动安装向导（已有配置不会被覆盖）"
+        elif dl:
+            hint_text = "下载后直接覆盖原 NetBianWallpaper.exe 即可完成更新"
+        else:
+            hint_text = "该版本暂未提供下载附件，可打开发布页查看"
+        self.hint = CaptionLabel(hint_text, self)
+        self.hint.setStyleSheet(f"color:{sub}; background:transparent;")
+        lay.addWidget(self.hint)
 
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -1130,23 +1202,85 @@ class UpdateDialog(QDialog):
             lambda: QDesktopServices.openUrl(QUrl(info.get("html_url") or GITHUB_RELEASES_PAGE)))
         row.addWidget(self.btn_page)
 
-        dl = info.get("download_url") or ""
         if dl:
-            dl_label = "下载安装包" if "setup" in dl.lower() else "前往下载"
+            dl_label = "下载并安装" if self._is_setup else "前往下载"
             self.btn_dl = PrimaryPushButton(FluentIcon.DOWNLOAD, dl_label, self)
-            self.btn_dl.clicked.connect(
-                lambda: QDesktopServices.openUrl(QUrl(dl)))
+            if self._is_setup:
+                self.btn_dl.clicked.connect(self._start_download)
+                # 跨线程信号：后台下载完成后回到主线程启动安装程序
+                self._dl_connected = True
+                bridge.update_download_done.connect(self._on_dl_done)
+                bridge.update_download_failed.connect(self._on_dl_failed)
+            else:
+                self.btn_dl.clicked.connect(
+                    lambda: QDesktopServices.openUrl(QUrl(dl)))
             row.addWidget(self.btn_dl)
         self.btn_later = PushButton("稍后", self)
         self.btn_later.clicked.connect(self.accept)
         row.addWidget(self.btn_later)
         lay.addLayout(row)
 
+    def _start_download(self):
+        """后台下载安装包（不阻塞界面）"""
+        if self._downloading:
+            return
+        self._downloading = True
+        self.btn_dl.setEnabled(False)
+        self.btn_dl.setText("下载中…")
+        self.hint.setText("正在从 GitHub 下载安装包，请稍候…")
+
+        def worker():
+            try:
+                path = download_update_installer(self._dl_url, self._dl_tag)
+            except Exception as e:
+                bridge.update_download_failed.emit(str(e) or "未知错误")
+            else:
+                bridge.update_download_done.emit(path)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_dl_done(self, path):
+        self._downloading = False
+        self.btn_dl.setEnabled(True)
+        self.btn_dl.setText("下载并安装")
+        self.hint.setText(f"下载完成，正在启动安装程序：{path}")
+        try:
+            os.startfile(path)
+        except Exception:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
+        self.accept()
+
+    def _on_dl_failed(self, msg):
+        self._downloading = False
+        self.btn_dl.setEnabled(True)
+        self.btn_dl.setText("浏览器下载")
+        self.hint.setText(f"自动下载失败（{msg}），可点「浏览器下载」或「打开发布页」手动获取")
+        # 失败后退回浏览器下载，避免反复重试卡住
+        try:
+            self.btn_dl.clicked.disconnect()
+        except Exception:
+            pass
+        self.btn_dl.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(self._dl_url)))
+
+    def _detach_dl_signals(self):
+        """弹窗关闭后断开跨线程信号，避免重复连接 / 向已销毁对象投递"""
+        if not getattr(self, "_dl_connected", False):
+            return
+        try:
+            bridge.update_download_done.disconnect(self._on_dl_done)
+            bridge.update_download_failed.disconnect(self._on_dl_failed)
+        except Exception:
+            pass
+        self._dl_connected = False
+
     def closeEvent(self, event):
+        self._detach_dl_signals()
         self._remember_skip()
         super().closeEvent(event)
 
     def accept(self):
+        self._detach_dl_signals()
         self._remember_skip()
         super().accept()
 
@@ -1433,6 +1567,9 @@ class Bridge(QObject):
     auto_switch_done = Signal(str)                 # title
     auto_switch_failed = Signal(str)
     update_checked = Signal(object)                # {"ok", "manual", "info"|"error"}
+    # 更新弹窗一键下载安装包（后台线程 → 主线程）
+    update_download_done = Signal(str)             # 本地安装包路径
+    update_download_failed = Signal(str)           # 错误信息
 
 
 bridge = Bridge()

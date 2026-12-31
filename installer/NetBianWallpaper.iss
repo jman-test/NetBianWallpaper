@@ -3,7 +3,7 @@
 ; 产物：dist\NetBianWallpaper-Setup-<版本>.exe
 
 #define MyAppName "彼岸桌面壁纸浏览器"
-#define MyAppVersion "1.0.4"
+#define MyAppVersion "1.0.5"
 #define MyAppExeName "NetBianWallpaper.exe"
 #define MyAppPublisher "你的大大大魔头"
 #define MyAppURL "https://github.com/jman-test/NetBianWallpaper"
